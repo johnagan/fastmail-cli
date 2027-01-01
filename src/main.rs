@@ -423,9 +423,23 @@ enum CalendarsCommand {
 #[cfg(feature = "dav")]
 #[derive(Subcommand)]
 enum FilesCommand {
-    /// List a folder (default: top level)
+    /// List a folder (default: top level). --recursive lists all descendants with PROPFIND Depth: infinity
     Ls {
         #[arg(default_value = "")]
+        path: String,
+        /// List the whole subtree in one PROPFIND Depth: infinity request instead of direct children only
+        #[arg(long)]
+        recursive: bool,
+    },
+    /// Show metadata for a file or folder: size, type, etag, dates, sha1, Fastmail fileid, and parent folder fileid.
+    /// Set FASTMAIL_WEB_U to the account's web u= short ID to also include web_url (omitted when unset)
+    Stat {
+        /// File or folder path relative to the Files root, such as Documents/report.pdf
+        path: String,
+    },
+    /// Create a folder and any missing parent folders (MKCOL per segment). Existing folders are fine
+    Mkdir {
+        /// Folder path to create, including missing parents
         path: String,
     },
     /// Download a file
@@ -967,7 +981,9 @@ fn ical_date(input: &str) -> Result<String> {
 async fn files(http: &reqwest::Client, creds: &Credentials, command: FilesCommand) -> Result<Value> {
     let dav = dav_for(http, creds)?;
     match command {
-        FilesCommand::Ls { path } => Ok(json!(dav.files_ls(&path).await?)),
+        FilesCommand::Ls { path, recursive } => Ok(json!(dav.files_ls(&path, recursive).await?)),
+        FilesCommand::Stat { path } => dav.files_stat(&path).await,
+        FilesCommand::Mkdir { path } => dav.files_mkdir(&path).await,
         FilesCommand::Rm { path, yes } => {
             require_yes(yes, "file")?;
             dav.file_delete(&path).await?;

@@ -20,7 +20,7 @@ JMAP is the primary path. CalDAV, CardDAV, WebDAV, and IMAP cover what JMAP does
 | New mail stream | `watch` | JMAP push | JMAP token (Email) |
 | Contacts | `contacts list`, `contacts create`, `contacts update`, `contacts delete --yes` | CardDAV | DAV app password |
 | Calendars | `calendars list`, `calendars events`, `calendars create`, `calendars update`, `calendars delete --yes`. `create` and `update` take `--dry-run` to show the change without writing it | CalDAV | DAV app password |
-| Files | `files ls`, `files get`, `files put`, `files mv`, `files rm --yes` | WebDAV | DAV app password |
+| Files | `files ls [--recursive]`, `files stat`, `files mkdir`, `files get`, `files put`, `files mv`, `files rm --yes` | WebDAV | DAV app password |
 | Notes | `notes list`, `notes get`, `notes create`, `notes put`, `notes delete --yes` | IMAP | IMAP app password |
 | Health check | `doctor` | all | all configured |
 | Shell completions | `completions bash\|zsh\|fish` | none | none |
@@ -197,6 +197,42 @@ Leaving both out lets Fastmail use the address it sees. The output says whether 
 ```
 
 Credentials come from the environment or the config file, so the cron job needs `FASTMAIL_USERNAME` and `FASTMAIL_DDNS_TOKEN` set.
+
+### Files
+
+Paths are relative to the top of your Fastmail Files (`Documents`, `websites`, and anything else at the root). Leading and trailing slashes are ignored.
+
+```sh
+fastmail files ls "Documents"                      # direct children (PROPFIND Depth: 1)
+fastmail files ls --recursive "Documents/Projects" # whole subtree (one PROPFIND Depth: infinity)
+fastmail files stat "Documents/Projects/a.pdf"     # metadata for one file or folder (Depth: 0 allprop)
+fastmail files mkdir "Documents/Projects/2027/Q1"  # creates missing parent folders too
+```
+
+`files ls` and `files ls --recursive` return the same entry shape (`name`, `href`, `directory`, `size`, `modified`), with the starting folder itself left out. `--recursive` sends one `Depth: infinity` PROPFIND and holds the whole list in memory as one JSON array. Fastmail supports `Depth: infinity` (thousands of entries return in a couple of seconds), but some other WebDAV servers disable it.
+
+`files mkdir` sends `MKCOL` for each path segment from top to bottom, so missing parents are created on the way. A `405` reply is accepted only when a follow-up `PROPFIND` confirms a folder is there — an existing file with the same name is an error. It prints `{"path", "href", "created"}`, where `created` is `true` if this call created at least one folder and `false` if every folder already existed.
+
+`files stat` output fields:
+
+| Field | Meaning |
+|---|---|
+| `path` | Normalized path (no leading or trailing slash) |
+| `name` | `displayname`, falling back to the last path segment |
+| `href` | Absolute WebDAV URL |
+| `is_dir` | `true` when `resourcetype` is a `collection` |
+| `size` | `getcontentlength` as a number; `null` for folders |
+| `content_type` | `getcontenttype`, or `null` |
+| `etag` | `getetag`, or `null` |
+| `last_modified` | `getlastmodified`, or `null` |
+| `creation_date` | `creationdate`, or `null` |
+| `sha1hex` | `sha1hex` from Fastmail's `ME:` namespace, or `null` if the server sends none |
+| `fileid` | String ID from the ownCloud `fileid` property (`http://owncloud.org/ns`), or `null` if absent |
+| `parent_path` | Parent folder's normalized path (`""` for the root), or `null` when statting the root itself |
+| `parent_fileid` | String `fileid` of the parent folder from a second `Depth: 0` PROPFIND, or `null` if unavailable |
+| `web_url` | Present only when `FASTMAIL_WEB_U` is set and both IDs are known (see below) |
+
+`fileid` and `sha1hex` are not standard WebDAV properties. They are matched by element local name, so any namespace prefix works, and they are `null` on servers that don't send them. `stat` returns IDs rather than web links by default because the `u=` query parameter Fastmail's web app uses isn't exposed over WebDAV and is never hardcoded. To get web links, set `FASTMAIL_WEB_U` in the environment to the account's `u=` short ID (visible in the URL when you open Files in `app.fastmail.com`); `stat` then includes `web_url` as `https://app.fastmail.com/files/<parent_fileid>/<fileid>?u=<u>`. `FASTMAIL_WEB_U` is read from the environment only, never the config file, and is not a credential.
 
 ### Shell completions
 
