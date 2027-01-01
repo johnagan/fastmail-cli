@@ -21,13 +21,15 @@ Set by environment variables (`FASTMAIL_USERNAME`, `FASTMAIL_JMAP_TOKEN`, `FASTM
 | Memos | `memos list` | JMAP token |
 | Contacts | `contacts list [--query Q]`, `contacts create --name N --email E --phone P --org O`, `contacts update HREF ...`, `contacts delete HREF --yes` | DAV password |
 | Calendars | `calendars list`, `calendars events NAME --from YYYY-MM-DD --to YYYY-MM-DD`, `calendars create NAME --title T --start RFC3339 --end RFC3339 [--location L] [--description D]`, `calendars update HREF ...`, `calendars delete HREF --yes` | DAV password |
-| Files | `files ls [PATH]`, `files get PATH --out FILE`, `files put LOCAL REMOTE [--overwrite]`, `files mv FROM TO`, `files rm PATH --yes` | DAV password |
+| Files | `files ls [PATH] [--recursive]`, `files stat PATH`, `files mkdir PATH`, `files get PATH --out FILE`, `files put LOCAL REMOTE [--overwrite]`, `files mv FROM TO [--overwrite]`, `files rm PATH --yes` | DAV password |
 | Notes | `notes list`, `notes get UID [--format markdown\|html]`, `notes create --title T --file note.md [--format markdown|html|text]`, `notes put UID --file note.md [--format ...] [--apply]`, `notes delete UID --yes` | IMAP password |
 | Dynamic DNS | `dynamic-dns update HOSTNAME [--ip ADDR] [--ipv6 ADDR]` (alias `ddns`) | Dynamic DNS token, a separate token from the JMAP one |
 
 Notes are markdown by default. `notes get` returns `markdown` plus `warnings` for formatting markdown can't express. `notes put` shows a diff and writes only with `--apply`.
 
 Calendar and contact `href` values come from the `list` or `events` output. Use them as-is for update and delete.
+
+`files mkdir` creates missing parent folders and leaves existing ones alone. `files ls --recursive` lists a whole subtree in one request. `files stat` returns `fileid`, `parent_fileid`, `sha1hex`, and size (`null` for folders); `fileid` is Fastmail-specific and can be `null` elsewhere. It adds `web_url` only when `FASTMAIL_WEB_U` is set in the environment.
 
 ## Rules for writes
 

@@ -1,4 +1,4 @@
-use crate::http::{encode_path, send};
+use crate::http::{encode_path, encode_segment, send};
 use anyhow::{bail, Context, Result};
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -268,22 +268,78 @@ impl Dav {
         Ok(out)
     }
 
-    pub async fn files_ls(&self, path: &str) -> Result<Vec<Value>> {
+    pub async fn files_ls(&self, path: &str, recursive: bool) -> Result<Vec<Value>> {
         let url = webdav_url(path, true);
         let body = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:displayname/><d:resourcetype/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>"#;
-        let entries = self.multistatus("PROPFIND", &url, "1", body).await?;
-        let own = url.trim_end_matches('/').to_string();
-        Ok(entries
-            .iter()
-            .filter(|e| absolute(WEBDAV, &e.href).trim_end_matches('/') != own)
-            .map(|e| json!({
-                "name": e.props.get("displayname").cloned().unwrap_or_default(),
-                "href": absolute(WEBDAV, &e.href),
-                "directory": e.types.iter().any(|t| t == "collection"),
-                "size": e.props.get("getcontentlength").and_then(|s| s.parse::<u64>().ok()),
-                "modified": e.props.get("getlastmodified"),
-            }))
-            .collect())
+        let depth = if recursive { "infinity" } else { "1" };
+        let entries = self.multistatus("PROPFIND", &url, depth, body).await?;
+        Ok(file_list_values(&url, &entries))
+    }
+
+    /// Metadata for one file or folder from PROPFIND Depth: 0 `allprop`, plus a best-effort
+    /// Depth: 0 lookup of its parent folder to fill in `parent_fileid`.
+    pub async fn files_stat(&self, path: &str) -> Result<Value> {
+        let normalized = normalize_file_path(path);
+        let url = webdav_url(&normalized, false);
+        let entries = self.multistatus("PROPFIND", &url, "0", ALLPROP_BODY).await?;
+        let entry = entries
+            .into_iter()
+            .next()
+            .with_context(|| format!("PROPFIND {url}: response has no entries"))?;
+        let parent_path = parent_file_path(&normalized);
+        let parent_fileid = match &parent_path {
+            Some(parent) => self.file_fileid(parent).await,
+            None => None,
+        };
+        let web_u = std::env::var("FASTMAIL_WEB_U").ok();
+        Ok(file_stat_value(&normalized, &entry, parent_path.as_deref(), parent_fileid.as_deref(), web_u.as_deref()))
+    }
+
+    /// Creates a folder and any missing parents, sending MKCOL for each path segment in order.
+    /// Treats 405 as already existing only when a follow-up PROPFIND confirms a collection.
+    pub async fn files_mkdir(&self, path: &str) -> Result<Value> {
+        let segments = mkdir_segments(path);
+        if segments.is_empty() {
+            bail!("files mkdir needs a folder path; the root folder already exists");
+        }
+        let mut created = false;
+        for segment in &segments {
+            let url = webdav_url(segment, false);
+            let resp = send(
+                self.http
+                    .request(Method::from_bytes(b"MKCOL")?, &url)
+                    .basic_auth(&self.username, Some(&self.password)),
+            )
+            .await?;
+            match resp.status().as_u16() {
+                200..=299 => created = true,
+                405 => {
+                    let body = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"#;
+                    let entries = self.multistatus("PROPFIND", &url, "0", body).await?;
+                    let is_dir = entries.first().is_some_and(|e| e.types.iter().any(|t| t == "collection"));
+                    if !is_dir {
+                        bail!("{segment} already exists and is not a folder (MKCOL HTTP 405)");
+                    }
+                }
+                status => bail!("MKCOL {url}: HTTP {status}"),
+            }
+        }
+        let normalized = normalize_file_path(path);
+        Ok(json!({
+            "path": normalized,
+            "href": webdav_url(&normalized, true),
+            "created": created,
+        }))
+    }
+
+    /// Looks up `fileid` for one path. Returns `None` on any non-207 reply or when the server sends no `fileid`.
+    async fn file_fileid(&self, path: &str) -> Option<String> {
+        let url = webdav_url(path, false);
+        let (status, text) = self.request("PROPFIND", &url, "0", ALLPROP_BODY).await.ok()?;
+        if status != 207 {
+            return None;
+        }
+        parse(&text).ok()?.into_iter().next()?.props.remove("fileid")
     }
 
     pub async fn files_get(&self, path: &str) -> Result<Vec<u8>> {
@@ -484,6 +540,96 @@ fn webdav_url(path: &str, directory: bool) -> String {
     }
 }
 
+const ALLPROP_BODY: &str = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:allprop/></d:propfind>"#;
+
+/// Normalizes a WebDAV path relative to the server root: no leading, trailing, or duplicate slashes.
+fn normalize_file_path(path: &str) -> String {
+    path.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
+}
+
+/// Returns the normalized parent path (`""` for the server root), or `None` when `path` is the root itself.
+fn parent_file_path(path: &str) -> Option<String> {
+    let normalized = normalize_file_path(path);
+    if normalized.is_empty() {
+        return None;
+    }
+    Some(match normalized.rsplit_once('/') {
+        Some((parent, _)) => parent.to_string(),
+        None => String::new(),
+    })
+}
+
+/// Cumulative folder paths to create in order, one MKCOL each: `a/b` -> `["a", "a/b"]`.
+fn mkdir_segments(path: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    for part in path.split('/').filter(|s| !s.is_empty()) {
+        if !current.is_empty() {
+            current.push('/');
+        }
+        current.push_str(part);
+        segments.push(current.clone());
+    }
+    segments
+}
+
+/// Maps a PROPFIND entry to the `files ls` JSON shape, shared by `ls` and `ls --recursive`.
+fn file_list_entry(e: &Entry) -> Value {
+    json!({
+        "name": e.props.get("displayname").cloned().unwrap_or_default(),
+        "href": absolute(WEBDAV, &e.href),
+        "directory": e.types.iter().any(|t| t == "collection"),
+        "size": e.props.get("getcontentlength").and_then(|s| s.parse::<u64>().ok()),
+        "modified": e.props.get("getlastmodified"),
+    })
+}
+
+fn file_list_values(url: &str, entries: &[Entry]) -> Vec<Value> {
+    let own = url.trim_end_matches('/');
+    entries
+        .iter()
+        .filter(|e| absolute(WEBDAV, &e.href).trim_end_matches('/') != own)
+        .map(file_list_entry)
+        .collect()
+}
+
+/// Builds the `files stat` JSON object. `fileid` is matched by local name, like every prop in `parse`,
+/// so ownCloud (`oc:fileid`) and other namespace prefixes all work. `web_url` is included only when
+/// `web_u` is non-empty and both file and parent IDs are known.
+fn file_stat_value(path: &str, entry: &Entry, parent_path: Option<&str>, parent_fileid: Option<&str>, web_u: Option<&str>) -> Value {
+    let is_dir = entry.types.iter().any(|t| t == "collection");
+    let name = entry
+        .props
+        .get("displayname")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| path.rsplit('/').next().unwrap_or("").to_string());
+    let size = if is_dir {
+        None
+    } else {
+        entry.props.get("getcontentlength").and_then(|s| s.parse::<u64>().ok())
+    };
+    let fileid = entry.props.get("fileid").map(String::as_str);
+    let mut out = serde_json::Map::new();
+    out.insert("path".into(), json!(path));
+    out.insert("name".into(), json!(name));
+    out.insert("href".into(), json!(absolute(WEBDAV, &entry.href)));
+    out.insert("is_dir".into(), json!(is_dir));
+    out.insert("size".into(), json!(size));
+    out.insert("content_type".into(), json!(entry.props.get("getcontenttype")));
+    out.insert("etag".into(), json!(entry.props.get("getetag")));
+    out.insert("last_modified".into(), json!(entry.props.get("getlastmodified")));
+    out.insert("creation_date".into(), json!(entry.props.get("creationdate")));
+    out.insert("sha1hex".into(), json!(entry.props.get("sha1hex")));
+    out.insert("fileid".into(), json!(fileid));
+    out.insert("parent_path".into(), json!(parent_path));
+    out.insert("parent_fileid".into(), json!(parent_fileid));
+    if let (Some(u), Some(pfid), Some(fid)) = (web_u.filter(|u| !u.is_empty()), parent_fileid, fileid) {
+        out.insert("web_url".into(), json!(format!("https://app.fastmail.com/files/{pfid}/{fid}?u={}", encode_segment(u))));
+    }
+    Value::Object(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,6 +685,161 @@ mod tests {
     #[test]
     fn escapes_commas_and_semicolons() {
         assert_eq!(escape_value("a, b; c"), "a\\, b\\; c");
+    }
+
+    #[test]
+    fn stat_parses_file_props_with_mixed_prefixes() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:oc="http://owncloud.org/ns">
+  <D:response>
+    <D:href>/Documents/Reports/q4%20report.pdf</D:href>
+    <D:propstat>
+      <d:prop xmlns:d="DAV:">
+        <d:displayname>q4 report.pdf</d:displayname>
+        <d:getcontentlength>66270</d:getcontentlength>
+        <d:getcontenttype>application/pdf</d:getcontenttype>
+        <d:getetag>"abc123"</d:getetag>
+        <d:getlastmodified>Fri, 01 Jan 2027 17:39:45 GMT</d:getlastmodified>
+        <d:creationdate>2027-01-01T17:33:40Z</d:creationdate>
+        <d:resourcetype/>
+        <sha1hex xmlns="ME:">f014dc1246b708b3de654e89a73b5533b797971b</sha1hex>
+        <oc:fileid>8653083607</oc:fileid>
+        <oc:checksums><oc:checksum>SHA1:f014dc1246b708b3de654e89a73b5533b797971b</oc:checksum></oc:checksums>
+      </d:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"#;
+        let entries = parse(xml).unwrap();
+        assert_eq!(entries.len(), 1);
+        let v = file_stat_value(
+            "Documents/Reports/q4 report.pdf",
+            &entries[0],
+            Some("Documents/Reports"),
+            Some("8653109311"),
+            Some("uABC"),
+        );
+        assert_eq!(v["path"], "Documents/Reports/q4 report.pdf");
+        assert_eq!(v["name"], "q4 report.pdf");
+        assert_eq!(v["href"], "https://myfiles.fastmail.com/Documents/Reports/q4%20report.pdf");
+        assert_eq!(v["is_dir"], false);
+        assert_eq!(v["size"], 66270);
+        assert_eq!(v["content_type"], "application/pdf");
+        assert_eq!(v["etag"], "\"abc123\"");
+        assert_eq!(v["last_modified"], "Fri, 01 Jan 2027 17:39:45 GMT");
+        assert_eq!(v["creation_date"], "2027-01-01T17:33:40Z");
+        assert_eq!(v["sha1hex"], "f014dc1246b708b3de654e89a73b5533b797971b");
+        assert_eq!(v["fileid"], "8653083607");
+        assert_eq!(v["parent_path"], "Documents/Reports");
+        assert_eq!(v["parent_fileid"], "8653109311");
+        assert_eq!(v["web_url"], "https://app.fastmail.com/files/8653109311/8653083607?u=uABC");
+    }
+
+    #[test]
+    fn stat_directory_has_null_size_and_handles_missing_optionals() {
+        let xml = r#"<?xml version="1.0"?>
+<multistatus xmlns="DAV:">
+  <response>
+    <href>/Documents/Archive/</href>
+    <propstat>
+      <prop>
+        <displayname>Archive</displayname>
+        <resourcetype><collection/></resourcetype>
+        <getcontentlength>0</getcontentlength>
+        <getcontenttype>httpd/unix-directory</getcontenttype>
+        <fileid xmlns="http://owncloud.org/ns">8653109311</fileid>
+      </prop>
+      <status>HTTP/1.1 200 OK</status>
+    </propstat>
+  </response>
+</multistatus>"#;
+        let entries = parse(xml).unwrap();
+        let v = file_stat_value("Documents/Archive", &entries[0], Some("Documents"), None, Some("uABC"));
+        assert_eq!(v["is_dir"], true);
+        assert!(v["size"].is_null());
+        assert_eq!(v["content_type"], "httpd/unix-directory");
+        assert!(v["etag"].is_null());
+        assert!(v["last_modified"].is_null());
+        assert!(v["creation_date"].is_null());
+        assert!(v["sha1hex"].is_null());
+        assert_eq!(v["fileid"], "8653109311");
+        assert_eq!(v["parent_path"], "Documents");
+        assert!(v["parent_fileid"].is_null());
+        assert!(v.get("web_url").is_none(), "web_url requires both file and parent IDs");
+
+        // Default namespace plus a non-oc prefix for fileid still matches by local name.
+        assert_eq!(entries[0].props.get("fileid").map(String::as_str), Some("8653109311"));
+    }
+
+    #[test]
+    fn stat_omits_web_url_unless_requested_and_possible() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/Documents/a.txt</d:href><d:propstat><d:prop><d:resourcetype/><x:fileid xmlns:x="urn:example">11</x:fileid></d:prop></d:propstat></d:response></d:multistatus>"#;
+        let entries = parse(xml).unwrap();
+        let without_u = file_stat_value("Documents/a.txt", &entries[0], Some("Documents"), Some("10"), None);
+        assert_eq!(without_u["fileid"], "11");
+        assert!(without_u.get("web_url").is_none());
+        let empty_u = file_stat_value("Documents/a.txt", &entries[0], Some("Documents"), Some("10"), Some(""));
+        assert!(empty_u.get("web_url").is_none());
+        let with_u = file_stat_value("Documents/a.txt", &entries[0], Some("Documents"), Some("10"), Some("x y"));
+        assert_eq!(with_u["web_url"], "https://app.fastmail.com/files/10/11?u=x%20y");
+        assert!(without_u["creation_date"].is_null());
+        assert!(without_u["sha1hex"].is_null());
+    }
+
+    #[test]
+    fn stat_name_falls_back_to_last_path_segment() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/Documents/report.pdf</d:href></d:response></d:multistatus>"#;
+        let entries = parse(xml).unwrap();
+        let v = file_stat_value("Documents/report.pdf", &entries[0], None, None, None);
+        assert_eq!(v["name"], "report.pdf");
+        assert_eq!(v["is_dir"], false);
+        assert!(v["content_type"].is_null());
+        assert!(v["fileid"].is_null());
+        assert!(v["parent_path"].is_null());
+        assert!(v["parent_fileid"].is_null());
+    }
+
+    #[test]
+    fn file_path_normalization_and_parent_paths() {
+        assert_eq!(normalize_file_path("/Documents//a/"), "Documents/a");
+        assert_eq!(normalize_file_path(""), "");
+        assert_eq!(normalize_file_path("/"), "");
+        assert_eq!(parent_file_path("Documents"), Some(String::new()));
+        assert_eq!(parent_file_path("/Documents/a/b.pdf"), Some("Documents/a".to_string()));
+        assert_eq!(parent_file_path("/Documents/"), Some(String::new()));
+        assert_eq!(parent_file_path(""), None);
+        assert_eq!(parent_file_path("/"), None);
+    }
+
+    #[test]
+    fn mkdir_plans_cumulative_segments() {
+        assert_eq!(mkdir_segments("Documents/a/b"), vec!["Documents", "Documents/a", "Documents/a/b"]);
+        assert_eq!(mkdir_segments("/Documents//a/"), vec!["Documents", "Documents/a"]);
+        assert_eq!(mkdir_segments("single"), vec!["single"]);
+        assert!(mkdir_segments("").is_empty());
+        assert!(mkdir_segments("/").is_empty());
+    }
+
+    #[test]
+    fn recursive_listing_keeps_ls_shape_and_skips_self() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:">
+ <d:response><d:href>/Documents/Team/</d:href><d:propstat><d:prop><d:displayname>Team</d:displayname><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+ <d:response><d:href>/Documents/Team/Sub/</d:href><d:propstat><d:prop><d:displayname>Sub</d:displayname><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+ <d:response><d:href>/Documents/Team/Sub/a%20%26%20b.txt</d:href><d:propstat><d:prop><d:displayname>a &amp; b.txt</d:displayname><d:resourcetype/><d:getcontentlength>12</d:getcontentlength><d:getlastmodified>Mon, 01 Dec 2026 00:00:00 GMT</d:getlastmodified></d:prop></d:propstat></d:response>
+</d:multistatus>"#;
+        let entries = parse(xml).unwrap();
+        let out = file_list_values("https://myfiles.fastmail.com/Documents/Team/", &entries);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["name"], "Sub");
+        assert_eq!(out[0]["directory"], true);
+        assert_eq!(out[1]["name"], "a & b.txt");
+        assert_eq!(out[1]["directory"], false);
+        assert_eq!(out[1]["size"], 12);
+        for item in &out {
+            let mut keys: Vec<&str> = item.as_object().unwrap().keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, vec!["directory", "href", "modified", "name", "size"]);
+        }
     }
 }
 
